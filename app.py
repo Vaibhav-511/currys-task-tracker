@@ -108,64 +108,83 @@ st.markdown(
     """
     <div class="hero-banner">
         <h1>⚡ Currys Shift Task Tracker</h1>
-        <p>Live shift checklist • Batch edits (no 429 spikes) • Mobile ready</p>
+        <p>Live shift checklist • Safe read-only refresh • Password & staff controls</p>
     </div>
     """,
     unsafe_allow_html=True,
 )
 
 # --- 3. HELPERS & CACHED GOOGLE SHEETS ---
+USER_COLS = ["name", "password_hash"]
+TASK_COLS = ["id", "employee_name", "task_text", "priority", "is_done"]
+PRIORITIES = ["High", "Medium", "Low"]
+PRIORITY_BADGE = {"High": "🔴 High", "Medium": "🟡 Medium", "Low": "🟢 Low"}
+PRIORITY_ORDER = {"High": 0, "Medium": 1, "Low": 2}
+
 def make_secret_password(password: str) -> str:
     return hashlib.sha256(password.encode()).hexdigest()
 
-PRIORITY_BADGE = {"High": "🔴 High", "Medium": "🟡 Medium", "Low": "🟢 Low"}
-PRIORITY_ORDER = {"High": 0, "Medium": 1, "Low": 2}
-PRIORITIES = ["High", "Medium", "Low"]
-
 conn = st.connection("gsheets", type=GSheetsConnection)
 
-def _read_users_from_sheet() -> pd.DataFrame:
-    df = conn.read(worksheet="users", ttl=120)
-    if df is None or df.empty or "name" not in df.columns:
-        return pd.DataFrame(columns=["name", "password_hash"])
-    df = df.dropna(how="all").copy()
-    df["name"] = df["name"].astype(str).str.strip()
-    df = df[df["name"] != ""]
-    return df[["name", "password_hash"]].drop_duplicates(subset=["name"])
+def _read_users_from_sheet(fallback: pd.DataFrame | None = None) -> pd.DataFrame:
+    df = conn.read(worksheet="users", ttl=0)
+    if df is None or not isinstance(df, pd.DataFrame):
+        return fallback.copy() if fallback is not None else pd.DataFrame(columns=USER_COLS)
+    if df.empty or "name" not in df.columns:
+        # Guard against a transient blank read wiping existing session users
+        if fallback is not None and not fallback.empty:
+            return fallback.copy()
+        return pd.DataFrame(columns=USER_COLS)
+    clean = df.dropna(how="all").copy()
+    clean["name"] = clean["name"].astype(str).str.strip()
+    clean["password_hash"] = clean.get("password_hash", "").astype(str).str.strip()
+    clean = clean[(clean["name"] != "") & (clean["name"].str.lower() != "nan")]
+    clean = clean[USER_COLS].drop_duplicates(subset=["name"], keep="last").reset_index(drop=True)
+    return clean
 
-def _read_tasks_from_sheet() -> pd.DataFrame:
-    df = conn.read(worksheet="tasks", ttl=120)
-    if df is None or df.empty or "id" not in df.columns:
-        return pd.DataFrame(columns=["id", "employee_name", "task_text", "priority", "is_done"])
-    df = df.dropna(how="all").copy()
-    df["id"] = pd.to_numeric(df["id"], errors="coerce").fillna(0).astype(int)
-    df["employee_name"] = df["employee_name"].astype(str).str.strip()
-    df["task_text"] = df["task_text"].astype(str)
-    df["priority"] = df["priority"].fillna("Medium").astype(str)
-    df.loc[~df["priority"].isin(PRIORITIES), "priority"] = "Medium"
-    df["is_done"] = pd.to_numeric(df["is_done"], errors="coerce").fillna(0).astype(int)
-    return df[["id", "employee_name", "task_text", "priority", "is_done"]]
+def _read_tasks_from_sheet(fallback: pd.DataFrame | None = None) -> pd.DataFrame:
+    df = conn.read(worksheet="tasks", ttl=0)
+    if df is None or not isinstance(df, pd.DataFrame):
+        return fallback.copy() if fallback is not None else pd.DataFrame(columns=TASK_COLS)
+    if df.empty or "id" not in df.columns:
+        if fallback is not None and not fallback.empty:
+            return fallback.copy()
+        return pd.DataFrame(columns=TASK_COLS)
+    clean = df.dropna(how="all").copy()
+    clean["id"] = pd.to_numeric(clean["id"], errors="coerce").fillna(0).astype(int)
+    clean["employee_name"] = clean["employee_name"].astype(str).str.strip()
+    clean["task_text"] = clean["task_text"].astype(str)
+    clean["priority"] = clean.get("priority", "Medium").fillna("Medium").astype(str)
+    clean.loc[~clean["priority"].isin(PRIORITIES), "priority"] = "Medium"
+    clean["is_done"] = pd.to_numeric(clean.get("is_done", 0), errors="coerce").fillna(0).astype(int)
+    clean = clean[TASK_COLS].reset_index(drop=True)
+    return clean
 
 def get_data(force_refresh: bool = False):
+    prev_users = st.session_state.get("users_df")
+    prev_tasks = st.session_state.get("tasks_df")
     if force_refresh or "users_df" not in st.session_state:
-        st.session_state.users_df = _read_users_from_sheet()
+        st.session_state.users_df = _read_users_from_sheet(fallback=prev_users)
     if force_refresh or "tasks_df" not in st.session_state:
-        st.session_state.tasks_df = _read_tasks_from_sheet()
+        st.session_state.tasks_df = _read_tasks_from_sheet(fallback=prev_tasks)
     return st.session_state.users_df, st.session_state.tasks_df
 
 def save_users(df: pd.DataFrame):
-    clean = df[["name", "password_hash"]].copy()
+    clean = df[USER_COLS].copy()
+    if clean.empty:
+        # Keep header row intact by writing an empty typed frame
+        clean = pd.DataFrame(columns=USER_COLS)
     conn.update(worksheet="users", data=clean)
-    conn.clear()
-    st.session_state.users_df = clean
+    st.session_state.users_df = clean.reset_index(drop=True)
 
 def save_tasks(df: pd.DataFrame):
-    clean = df[["id", "employee_name", "task_text", "priority", "is_done"]].copy()
+    clean = df[TASK_COLS].copy()
+    if clean.empty:
+        clean = pd.DataFrame(columns=TASK_COLS)
     conn.update(worksheet="tasks", data=clean)
-    conn.clear()
-    st.session_state.tasks_df = clean
+    st.session_state.tasks_df = clean.reset_index(drop=True)
 
-# --- 4. TOP NAVIGATION (REFRESH IS READ-ONLY) ---
+# --- 4. TOP NAVIGATION (STRICTLY READ-ONLY REFRESH) ---
 nav_col, ref_col = st.columns([4, 1])
 with nav_col:
     mode = st.segmented_control(
@@ -175,13 +194,21 @@ with nav_col:
         label_visibility="collapsed",
     )
 with ref_col:
-    if st.button("🔄 Refresh", use_container_width=True, help="Reload latest data from Google Sheets"):
-        conn.clear()
+    if st.button("🔄 Refresh", use_container_width=True, help="Read-only reload from Google Sheets"):
+        try:
+            conn.clear()
+        except Exception:
+            pass
         get_data(force_refresh=True)
-        st.toast("Refreshed from Google Sheets")
+        st.toast("Reloaded users & tasks (nothing wiped)")
         st.rerun()
 
-users_df, tasks_df = get_data(force_refresh=False)
+try:
+    users_df, tasks_df = get_data(force_refresh=False)
+except Exception as e:
+    st.error(f"Could not read Google Sheets (likely rate limit or connection issue): {e}")
+    users_df = st.session_state.get("users_df", pd.DataFrame(columns=USER_COLS))
+    tasks_df = st.session_state.get("tasks_df", pd.DataFrame(columns=TASK_COLS))
 
 # ==========================================
 # MODE A: EMPLOYEE LOGIN
@@ -282,10 +309,10 @@ elif mode == "Admin Dashboard":
             ):
                 remaining_tasks = tasks_df[tasks_df["is_done"] != 1].copy()
                 save_tasks(remaining_tasks)
-                st.success(f"Removed {done_count} completed tasks. Kept {len(remaining_tasks)} pending tasks and all users.")
+                st.success(f"Cleared {done_count} completed tasks. Kept {len(remaining_tasks)} pending tasks and all {len(users_df)} staff.")
                 st.rerun()
 
-            st.caption("Users are never removed here—only completed tasks are cleared.")
+            st.caption("Staff members are never deleted here. Only completed tasks are removed.")
             st.write("")
 
             if users_df.empty:
@@ -361,8 +388,7 @@ elif mode == "Admin Dashboard":
                             with st.container(border=True):
                                 top_l, top_r = st.columns([5, 1])
                                 top_l.markdown(f"{status_icon} **Task #{tid}**")
-                                mark_del = top_r.checkbox("Del", key=f"del_chk_{tid}")
-                                if mark_del:
+                                if top_r.checkbox("Del", key=f"del_chk_{tid}"):
                                     delete_ids.append(tid)
 
                                 e1, e2, e3 = st.columns([2, 1, 3])
@@ -382,8 +408,7 @@ elif mode == "Admin Dashboard":
                                     }
                                 )
 
-                        submitted = st.form_submit_button("💾 Save All Edits & Deletions", type="primary", use_container_width=True)
-                        if submitted:
+                        if st.form_submit_button("💾 Save All Edits & Deletions", type="primary", use_container_width=True):
                             edit_map = {r["id"]: r for r in edited_rows}
                             final_df = tasks_df.copy()
                             for tid, r in edit_map.items():
@@ -394,10 +419,10 @@ elif mode == "Admin Dashboard":
                             if delete_ids:
                                 final_df = final_df[~final_df["id"].isin(delete_ids)].copy()
                             save_tasks(final_df)
-                            st.success(f"Saved edits and deleted {len(delete_ids)} task(s) in one write.")
+                            st.success(f"Saved edits and deleted {len(delete_ids)} task(s).")
                             st.rerun()
 
-        # --- TAB 3: MANAGE EMPLOYEES (ADD & DELETE) ---
+        # --- TAB 3: MANAGE EMPLOYEES (ADD, CHANGE PASSWORD, DELETE) ---
         with tab3:
             with st.container(border=True):
                 st.markdown("#### Add New Employee")
@@ -417,17 +442,34 @@ elif mode == "Admin Dashboard":
                         st.warning("Please enter both a name and a password.")
 
             st.write("")
-            st.markdown("#### Current Employees")
-            if users_df.empty:
-                st.info("No employees yet.")
-            else:
-                for user in sorted(users_df["name"].tolist()):
-                    c1, c2 = st.columns([4, 1])
-                    c1.write(f"👤 **{user}**")
-                    if c2.button("Remove", key=f"rm_user_{user}"):
-                        remaining_users = users_df[users_df["name"] != user].copy()
+            if not users_df.empty:
+                user_names = sorted(users_df["name"].tolist())
+
+                # Change Staff Password
+                with st.container(border=True):
+                    st.markdown("#### 🔑 Change Staff Password")
+                    pw_user = st.selectbox("Select employee", user_names, key="pw_user_select")
+                    new_pw = st.text_input("New password / PIN", type="password", key="pw_new_input")
+                    if st.button("Update Password", use_container_width=True):
+                        if new_pw.strip():
+                            updated_users = users_df.copy()
+                            updated_users.loc[updated_users["name"] == pw_user, "password_hash"] = make_secret_password(new_pw.strip())
+                            save_users(updated_users)
+                            st.success(f"Password updated for **{pw_user}**.")
+                            st.rerun()
+                        else:
+                            st.warning("Enter a new password first.")
+
+                st.write("")
+                # Delete Staff Member (with explicit confirm checkbox)
+                with st.container(border=True):
+                    st.markdown("#### 🗑️ Delete Staff Member")
+                    del_user = st.selectbox("Select employee to remove", user_names, key="del_user_select")
+                    confirm_del = st.checkbox(f"I want to permanently remove **{del_user}**", key="confirm_del_user")
+                    if st.button("Delete Staff Member", type="secondary", use_container_width=True, disabled=not confirm_del):
+                        remaining_users = users_df[users_df["name"] != del_user].copy()
                         save_users(remaining_users)
-                        st.success(f"Removed user **{user}**.")
+                        st.success(f"Removed **{del_user}** from staff list.")
                         st.rerun()
 
     elif admin_pass:
