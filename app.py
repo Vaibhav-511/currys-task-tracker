@@ -1,7 +1,8 @@
 import hashlib
+import gspread
 import pandas as pd
 import streamlit as st
-from streamlit_gsheets import GSheetsConnection
+from google.oauth2.service_account import Credentials
 
 # --- 1. PAGE CONFIG ---
 st.set_page_config(
@@ -108,13 +109,13 @@ st.markdown(
     """
     <div class="hero-banner">
         <h1>⚡ Currys Shift Task Tracker</h1>
-        <p>Live shift checklist • Safe read-only refresh • Password & staff controls</p>
+        <p>Live shift checklist • Persistent Google Sheets storage • Mobile ready</p>
     </div>
     """,
     unsafe_allow_html=True,
 )
 
-# --- 3. HELPERS & CACHED GOOGLE SHEETS ---
+# --- 3. CONSTANTS & HELPERS ---
 USER_COLS = ["name", "password_hash"]
 TASK_COLS = ["id", "employee_name", "task_text", "priority", "is_done"]
 PRIORITIES = ["High", "Medium", "Low"]
@@ -124,41 +125,62 @@ PRIORITY_ORDER = {"High": 0, "Medium": 1, "Low": 2}
 def make_secret_password(password: str) -> str:
     return hashlib.sha256(password.encode()).hexdigest()
 
-conn = st.connection("gsheets", type=GSheetsConnection)
+def _get_spreadsheet():
+    cfg = st.secrets["connections"]["gsheets"]
+    scopes = [
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive",
+    ]
+    creds = Credentials.from_service_account_info(dict(cfg), scopes=scopes)
+    client = gspread.authorize(creds)
+    return client.open_by_url(cfg["spreadsheet"])
+
+def _read_sheet_df(ws_name: str, cols: list[str]) -> pd.DataFrame:
+    sh = _get_spreadsheet()
+    ws = sh.worksheet(ws_name)
+    values = ws.get_all_values()
+    if not values:
+        ws.update("A1", [cols])
+        return pd.DataFrame(columns=cols)
+    headers = [h.strip() for h in values[0]]
+    rows = values[1:]
+    if headers != cols:
+        ws.update("A1", [cols])
+    records = []
+    for r in rows:
+        padded = (r + [""] * len(cols))[: len(cols)]
+        if any(cell.strip() for cell in padded):
+            records.append(dict(zip(cols, padded)))
+    return pd.DataFrame(records, columns=cols) if records else pd.DataFrame(columns=cols)
+
+def _write_sheet_df(ws_name: str, cols: list[str], df: pd.DataFrame):
+    sh = _get_spreadsheet()
+    ws = sh.worksheet(ws_name)
+    clean = df[cols].fillna("")
+    payload = [cols] + [[str(v) for v in row] for row in clean.values.tolist()]
+    ws.clear()
+    ws.update("A1", payload)
 
 def _read_users_from_sheet(fallback: pd.DataFrame | None = None) -> pd.DataFrame:
-    df = conn.read(worksheet="users", ttl=0)
-    if df is None or not isinstance(df, pd.DataFrame):
-        return fallback.copy() if fallback is not None else pd.DataFrame(columns=USER_COLS)
-    if df.empty or "name" not in df.columns:
-        # Guard against a transient blank read wiping existing session users
-        if fallback is not None and not fallback.empty:
-            return fallback.copy()
-        return pd.DataFrame(columns=USER_COLS)
-    clean = df.dropna(how="all").copy()
-    clean["name"] = clean["name"].astype(str).str.strip()
-    clean["password_hash"] = clean.get("password_hash", "").astype(str).str.strip()
-    clean = clean[(clean["name"] != "") & (clean["name"].str.lower() != "nan")]
-    clean = clean[USER_COLS].drop_duplicates(subset=["name"], keep="last").reset_index(drop=True)
-    return clean
+    df = _read_sheet_df("users", USER_COLS)
+    if df.empty and fallback is not None and not fallback.empty:
+        return fallback.copy()
+    df["name"] = df["name"].astype(str).str.strip()
+    df["password_hash"] = df["password_hash"].astype(str).str.strip()
+    df = df[df["name"] != ""].drop_duplicates(subset=["name"], keep="last").reset_index(drop=True)
+    return df
 
 def _read_tasks_from_sheet(fallback: pd.DataFrame | None = None) -> pd.DataFrame:
-    df = conn.read(worksheet="tasks", ttl=0)
-    if df is None or not isinstance(df, pd.DataFrame):
-        return fallback.copy() if fallback is not None else pd.DataFrame(columns=TASK_COLS)
-    if df.empty or "id" not in df.columns:
-        if fallback is not None and not fallback.empty:
-            return fallback.copy()
-        return pd.DataFrame(columns=TASK_COLS)
-    clean = df.dropna(how="all").copy()
-    clean["id"] = pd.to_numeric(clean["id"], errors="coerce").fillna(0).astype(int)
-    clean["employee_name"] = clean["employee_name"].astype(str).str.strip()
-    clean["task_text"] = clean["task_text"].astype(str)
-    clean["priority"] = clean.get("priority", "Medium").fillna("Medium").astype(str)
-    clean.loc[~clean["priority"].isin(PRIORITIES), "priority"] = "Medium"
-    clean["is_done"] = pd.to_numeric(clean.get("is_done", 0), errors="coerce").fillna(0).astype(int)
-    clean = clean[TASK_COLS].reset_index(drop=True)
-    return clean
+    df = _read_sheet_df("tasks", TASK_COLS)
+    if df.empty and fallback is not None and not fallback.empty:
+        return fallback.copy()
+    df["id"] = pd.to_numeric(df["id"], errors="coerce").fillna(0).astype(int)
+    df["employee_name"] = df["employee_name"].astype(str).str.strip()
+    df["task_text"] = df["task_text"].astype(str)
+    df["priority"] = df["priority"].replace("", "Medium")
+    df.loc[~df["priority"].isin(PRIORITIES), "priority"] = "Medium"
+    df["is_done"] = pd.to_numeric(df["is_done"], errors="coerce").fillna(0).astype(int)
+    return df[TASK_COLS].reset_index(drop=True)
 
 def get_data(force_refresh: bool = False):
     prev_users = st.session_state.get("users_df")
@@ -171,20 +193,15 @@ def get_data(force_refresh: bool = False):
 
 def save_users(df: pd.DataFrame):
     clean = df[USER_COLS].copy()
-    if clean.empty:
-        # Keep header row intact by writing an empty typed frame
-        clean = pd.DataFrame(columns=USER_COLS)
-    conn.update(worksheet="users", data=clean)
+    _write_sheet_df("users", USER_COLS, clean)
     st.session_state.users_df = clean.reset_index(drop=True)
 
 def save_tasks(df: pd.DataFrame):
     clean = df[TASK_COLS].copy()
-    if clean.empty:
-        clean = pd.DataFrame(columns=TASK_COLS)
-    conn.update(worksheet="tasks", data=clean)
+    _write_sheet_df("tasks", TASK_COLS, clean)
     st.session_state.tasks_df = clean.reset_index(drop=True)
 
-# --- 4. TOP NAVIGATION (STRICTLY READ-ONLY REFRESH) ---
+# --- 4. TOP NAVIGATION (READ-ONLY REFRESH) ---
 nav_col, ref_col = st.columns([4, 1])
 with nav_col:
     mode = st.segmented_control(
@@ -194,19 +211,15 @@ with nav_col:
         label_visibility="collapsed",
     )
 with ref_col:
-    if st.button("🔄 Refresh", use_container_width=True, help="Read-only reload from Google Sheets"):
-        try:
-            conn.clear()
-        except Exception:
-            pass
+    if st.button("🔄 Refresh", use_container_width=True, help="Reload users and tasks from Google Sheets"):
         get_data(force_refresh=True)
-        st.toast("Reloaded users & tasks (nothing wiped)")
+        st.toast("Refreshed from Google Sheets")
         st.rerun()
 
 try:
     users_df, tasks_df = get_data(force_refresh=False)
 except Exception as e:
-    st.error(f"Could not read Google Sheets (likely rate limit or connection issue): {e}")
+    st.error(f"Could not connect to Google Sheets: {e}")
     users_df = st.session_state.get("users_df", pd.DataFrame(columns=USER_COLS))
     tasks_df = st.session_state.get("tasks_df", pd.DataFrame(columns=TASK_COLS))
 
@@ -445,7 +458,6 @@ elif mode == "Admin Dashboard":
             if not users_df.empty:
                 user_names = sorted(users_df["name"].tolist())
 
-                # Change Staff Password
                 with st.container(border=True):
                     st.markdown("#### 🔑 Change Staff Password")
                     pw_user = st.selectbox("Select employee", user_names, key="pw_user_select")
@@ -461,7 +473,6 @@ elif mode == "Admin Dashboard":
                             st.warning("Enter a new password first.")
 
                 st.write("")
-                # Delete Staff Member (with explicit confirm checkbox)
                 with st.container(border=True):
                     st.markdown("#### 🗑️ Delete Staff Member")
                     del_user = st.selectbox("Select employee to remove", user_names, key="del_user_select")
